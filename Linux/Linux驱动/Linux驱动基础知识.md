@@ -219,3 +219,11 @@ if (offset > max_size || len > max_size - offset)
 ### 标准错误码返回
 
 - **错误码采用 Linux 内核约定。** 通常返回负的 `-errno`，如 `-ENOMEM`、`-EINVAL`、`-ETIMEDOUT` 和 `-EPROBE_DEFER`。`ERR_PTR()` / `IS_ERR()` / `PTR_ERR()` 适用于专门采用错误指针约定的指针返回 API；普通指针不能一律假设可用这种方式判错。
+
+## 内核态C库在Linux设备驱动常用的函数
+
+### 1. 内核内存分配与生命周期托管
+
+内核内存分配必须区分**物理连续性**、**是否允许睡眠**以及**资源自动回收（`devm_*`）**：
+
+
