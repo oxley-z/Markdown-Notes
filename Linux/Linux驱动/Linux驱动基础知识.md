@@ -283,7 +283,7 @@ if (offset > max_size || len > max_size - offset)
 	- `<linux/bitops.h>`：原子位操作 `set_bit()`、`clear_bit()`、`test_and_set_bit()`，以及位查找 `find_first_bit()`、`ffs()`、`fls()`、`hweight32()`（统计 1 的个数）。
 	- `<asm/byteorder.h>`：`cpu_to_le32()`、`le32_to_cpu()`、`cpu_to_be32()`、`be32_to_cpu()`（处理 CPU 与外设寄存器/描述符的大小端差异）。
 ### 4. 并发同步、原子操作与内存屏障
-#### 自旋锁
+#### 自旋锁（Spinlock）
 自旋锁（Spinlock）是 Linux 内核中最核心的底层并发同步原语，主要用于保护**极短的临界区**以及**中断上下文与其他执行上下文共享的数据结构**。当一个 CPU 核心尝试获取已被其他核心占用的自旋锁时，它**不会休眠或让出 CPU**，而是在原地循环忙等（Spin），直到锁被释放。
 
 自旋锁的本质是利用 CPU 硬件提供的**原子读-改-写指令**（如 x86 的 `LOCK CMPXCHG`、ARM 的 `LDXR/STXR` 或 `LSE Atomics`）配合内存屏障实现多核互斥。
@@ -387,18 +387,16 @@ void handle_error(struct my_dev *dev)
 <mark style="background: #FFF3A3A6;">如何解决？</mark>
 持锁期间严禁任何可能阻塞的调用，内存分配必须改用 `GFP_ATOMIC` 并做好判空处理。
 
-
-
-
 自旋锁必须遵守的规则：
 - 持锁期间绝对禁止睡眠（原子上下文红线）；
 - 临界区必须极短；
 - 严禁递归加锁（不可重入）；
 - 多把锁必须严格按固定顺序获取；
-#### 互斥锁
+#### 互斥锁（Mutex）
 互斥锁（`struct mutex`）是 Linux 内核中最常用的**可睡眠互斥原语**，专门用于保护**仅在进程上下文运行、耗时较长或临界区内可能发生睡眠**的共享资源（例如用户线程通过 `ioctl` 提交 DMA 请求、I2C/SPI/MDIO 等慢速总线通信）。当线程尝试获取已被占用的互斥锁时，它会主动让出 CPU 进入休眠状态（阻塞），待锁释放后再被调度器唤醒。
 
-
+类似于
+> **一把只有一把钥匙的房间**：谁拿到钥匙谁进去，别人拿不到就**去旁边睡觉等通知**，而不是站在门口一直拧把手。
 
 
 |**接口函数**|**行为与返回值**|**典型适用场景**|
@@ -411,14 +409,33 @@ void handle_error(struct my_dev *dev)
 |**`mutex_unlock(&lock)`**|释放互斥锁并唤醒等待队列中的下一个线程|必须由持锁线程成对调用|
 |**`mutex_destroy(&lock)`**|调试阶段标记锁已销毁（开启 `CONFIG_DEBUG_MUTEXES` 时检测非法复用）|设备 `remove()` 释放私有结构体前调用|
 
+**互斥锁常见问题**：
+
+<mark style="background: #FFF3A3A6;">递归加锁死锁</mark>
+Linux 内核的 `struct mutex` 默认不支持重入。同一线程在持有 `mutex` 时，直接或通过深层调用链再次请求同一把锁，会立刻把自己挂起休眠，且永远没人能唤醒它。
+
+<mark style="background: #FFF3A3A6;">如何解决？</mark>
+采用与自旋锁相同的拆分范式——拆分为带锁入口函数和内部无锁辅助函数（如 `__do_op_locked()`），并在内部函数开头加上 `lockdep_assert_held(&dev->lock)` 强制校验。
+
+<mark style="background: #FFF3A3A6;">在中断或者原子上下文中使用互斥锁会出现什么现象？</mark>
+在硬中断 ISR、Softirq/Tasklet、Timer 回调或持有 `spinlock` 期间调用 `mutex_lock()`。一旦触发睡眠调度，内核立刻报 `BUG: scheduling while atomic` 崩溃。
+
+<mark style="background: #FFF3A3A6;">如何解决？</mark>
+凡是与中断共享的临界区，一律改用 `spinlock_t`；若必须在中断触发后获取 `mutex`，应将耗时逻辑推迟到 **Threaded IRQ（线程化中断）** 或 **Workqueue（工作队列）** 中执行。
+
+<mark style="background: #FFF3A3A6;">优先级反转（Priority Inversion）</mark>
+低优先级任务 L 持有 `mutex` 后，被中等优先级任务 M 抢占 CPU；此时高优先级任务 H 尝试获取同一把 `mutex` 被迫休眠。只要 M 一直霸占 CPU，L 就没机会运行并释放锁，导致高优先级任务 H 被低/中优先级任务无限期阻塞。
+
+<mark style="background: #FFF3A3A6;">如何解决？</mark>
+普通 `struct mutex` **不支持优先级继承（PI）**。在强实时嵌入式或工业控制场景下，应改用支持优先级继承的 **`struct rt_mutex`**（当 H 等待 L 持有的锁时，内核会临时将 L 的优先级提升至与 H 相同，使其尽快运行完并释放锁）。
+
 自旋锁必须遵守的规则：
 - 严禁在中断或原子上下文中使用；
 - 严格的“谁加锁、谁解锁”所有权原则（Ownership）；
 - 严禁递归加锁（不可重入）；
 - 严禁对已持有的锁重新初始化或释放其宿主内存；
-- 
-
-
+- 多锁加锁顺序与优先级反转防范;
+	- 同时获取多把互斥锁时，所有代码路径必须严格遵守统一的加锁顺序，避免 **AB-BA 死锁**（开发期开启 `CONFIG_PROVE_LOCKING` / Lockdep 检测）。
 
 #### 原子变量
 
