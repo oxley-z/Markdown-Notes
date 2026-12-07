@@ -222,8 +222,46 @@ if (offset > max_size || len > max_size - offset)
 
 ## 内核态C库在Linux设备驱动常用的函数
 
-### 1. 内核内存分配与生命周期托管
+### 1. 内核内存分配与生命周期托管（`devm_*` / `pcim_*` / `dmam_*`）
 
 内核内存分配必须区分**物理连续性**、**是否允许睡眠**以及**资源自动回收（`devm_*`）**：
 
+| 函数接口                                        | 头文件                   | 核心用途与注意事项                                                                                             |
+| ------------------------------------------- | --------------------- | ----------------------------------------------------------------------------------------------------- |
+| `kmalloc()` / `kzalloc()` / `kfree()`       | <linux/slab.h>        | 分配**物理连续**的普通内核内存（`kzalloc` 自动清零）。进程上下文用 `GFP_KERNEL`（允许睡眠），中断/自旋锁等原子上下文必须用 `GFP_ATOMIC`（严禁睡眠）        |
+| `devm_kzalloc()` / `devm_kmalloc()`         | <linux/device.h>      | **设备托管内存分配**。绑定到 `struct device`，当 `probe()` 失败或 `remove()` 卸载时自动逆序释放，现代驱动存放私有数据首选                    |
+| `vmalloc()` / `vzalloc()` / `vfree()`       | <linux/vmalloc.h>     | 分配**虚拟连续、物理不连续**的大块内存（如加载固件镜像），仅限进程上下文，不可直接用于连续 DMA                                                   |
+| `kvmalloc()` / `kvzalloc()` / `kvfree()`    | <linux/mm.h>          | 优先尝试 `kmalloc`，物理连续内存不足时自动降级为 `vmalloc`                                                               |
+| `__get_free_pages()` / `alloc_pages()`      | <linux/gfp.h>         | 按页（$2^N$ 个物理页框）分配连续底层物理页，适合需要严格页对齐或构建 Scatter-Gather 列表的场景                                            |
+| `dma_alloc_coherent()` / `dma_map_single()` | <linux/dma-mapping.h> | **分配一致性 DMA 内存**（适合描述符环）或**映射流式 DMA 缓冲区**（配合 `dma_sync_single_for_*` 处理 Cache 一致性），获取合法的 `dma_addr_t` |
+
+传统驱动在 `probe()` 初始化失败或 `remove()` 卸载时，需要手写冗长的 `goto` 逆序清理代码，极易漏释资源。Linux 内核引入了 **Devres（Device Resource Management）** 机制：所有带 `devm_`、`pcim_`、`dmam_` 前缀的接口都会将申请的资源挂载到 `struct device` 的内部链表上；**一旦 `probe()` 返回错误码，或设备 `remove()` 执行完毕，内核会自动按申请的严格逆序释放全部资源**。
+
+现代驱动编写中，全生命周期托管不仅覆盖内存，还覆盖了几乎所有硬件与系统资源：
+
+- **内存托管**：`devm_kzalloc()` / `devm_kmalloc()` / `devm_kcalloc()` / `devm_kstrdup()`，用于分配绑定设备生命周期的私有数据结构，是现代驱动 `probe()` 的首选。
+- **DMA 内存托管**：`dmam_alloc_coherent()`，等价于 `dma_alloc_coherent()` 的自动托管版本，卸载时自动释放一致性 DMA 缓冲区。
+- **MMIO 寄存器映射托管**：
+	- 通用平台外设：`devm_ioremap_resource()` / `devm_platform_ioremap_resource()`，自动完成“申请内存区独占 + `ioremap` 映射”。
+	- PCIe 设备：`pcim_enable_device()`（自动使能与关闭设备）、`pcim_iomap_regions()` + `pcim_iomap_table()`（等价于 `pci_request_regions()` + `pci_iomap()` 的托管版）。
+- **中断托管**：`devm_request_irq()` / `devm_request_threaded_irq()`，设备解绑时自动释放中断号。
+- **SoC 片上基础资源托管**：`devm_clk_get()`（时钟）、`devm_reset_control_get()`（复位）、`devm_gpiod_get()`（GPIO）、`devm_regulator_get()`（电源域），均在设备卸载时自动归还引用。
+- **自定义兜底托管（高频工程利器）**：`devm_add_action_or_reset(dev, action_fn, data)`。对于内核没有提供 `devm_*` 版本的动作（如 `clk_prepare_enable()`、创建 Workqueue、注册自定义回调），可以用它把释放函数手动塞进 `devres` 链表，彻底消除 `goto` 回滚链并保证严格的逆序释放。
+
+<mark style="background: #FF5582A6;">避坑点</mark>：
+- **进程上下文**（`probe()`、`ioctl()`、`read()`/`write()`）：分配内存使用 `GFP_KERNEL`，内存紧张时允许休眠等待回收，成功率高。
+- **原子上下文**（硬中断 ISR、Softirq/Tasklet、持有 `spinlock` 期间）：**绝对禁止睡眠**，内存分配必须用 `GFP_ATOMIC`（可能失败，必须判空），且严禁调用 `vmalloc()`、`mutex_lock()` 或 `copy_from_user()`。
+- 绝不能直接把 `kmalloc()` 返回的虚拟地址或 `virt_to_phys()` 转出的物理地址写入硬件 DMA 寄存器。
+- 必须在 `probe()` 中先调用 `dma_set_mask_and_coherent(&dev, DMA_BIT_MASK(64))`（不支持则回退 32 位）声明硬件寻址能力。
+- 使用 `dma_map_single()` 做流式 DMA 时，CPU 与硬件交替访问前后必须调用 `dma_sync_single_for_device()` / `dma_sync_single_for_cpu()` 维护 Cache 一致性；`vmalloc()` 内存物理不连续，不能用 `dma_map_single()`，必须逐页提取后走 `dma_map_sg()`。
+- **禁止跨接口释放**：用 `devm_kzalloc()` 申请的内存绝不能调用普通 `kfree()` 释放（卸载时会触发 Double Free 宕机），若需提前手动释放必须调用 `devm_kfree()`。
+- SoC 片上外设常依赖其他驱动（如 Clock、Reset、Pinctrl、Regulator）先初始化完成。如果在 `probe()` 中获取这些资源返回 `-EPROBE_DEFER`，驱动不要当成致命报错打印 `dev_err`，而是直接向上返回 `-EPROBE_DEFER`（或使用 `dev_err_probe()`），内核会自动把该设备挂入延迟队列，待依赖驱动就绪后重新触发 `probe()`。
+- Linux 内核栈空间通常仅 8KB ~ 16KB，驱动函数内**严禁在栈上定义大数组（如 `char buf[4096]`）或写递归**，大缓冲区一律走动态分配；同时内核默认不保存浮点寄存器，严禁在驱动中使用 `float` / `double`。
+
+### 2. 字符串处理、内存操作与安全校验
+
+内核重实现了标准库操作，并增加了防溢出（`strscpy`）和防整数回绕宏：
+- **内存块操作**（`<linux/string.h>`）：`memset()`、`memcpy()`、`memmove()`、`memcmp()`、`memzero_explicit()`（清零敏感密钥，防止被编译器优化消除）。
+- **安全字符串操作**（`<linux/string.h>`）：
+- 
 
