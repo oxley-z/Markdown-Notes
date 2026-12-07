@@ -256,12 +256,174 @@ if (offset > max_size || len > max_size - offset)
 - 使用 `dma_map_single()` 做流式 DMA 时，CPU 与硬件交替访问前后必须调用 `dma_sync_single_for_device()` / `dma_sync_single_for_cpu()` 维护 Cache 一致性；`vmalloc()` 内存物理不连续，不能用 `dma_map_single()`，必须逐页提取后走 `dma_map_sg()`。
 - **禁止跨接口释放**：用 `devm_kzalloc()` 申请的内存绝不能调用普通 `kfree()` 释放（卸载时会触发 Double Free 宕机），若需提前手动释放必须调用 `devm_kfree()`。
 - SoC 片上外设常依赖其他驱动（如 Clock、Reset、Pinctrl、Regulator）先初始化完成。如果在 `probe()` 中获取这些资源返回 `-EPROBE_DEFER`，驱动不要当成致命报错打印 `dev_err`，而是直接向上返回 `-EPROBE_DEFER`（或使用 `dev_err_probe()`），内核会自动把该设备挂入延迟队列，待依赖驱动就绪后重新触发 `probe()`。
-- Linux 内核栈空间通常仅 8KB ~ 16KB，驱动函数内**严禁在栈上定义大数组（如 `char buf[4096]`）或写递归**，大缓冲区一律走动态分配；同时内核默认不保存浮点寄存器，严禁在驱动中使用 `float` / `double`。
+- Linux 内核栈空间通常仅 8KB ~ 16KB，驱动函数内 **严禁在栈上定义大数组（如 `char buf[4096]`）或写递归**，大缓冲区一律走动态分配；同时内核默认不保存浮点寄存器，严禁在驱动中使用 `float` / `double`。
 
 ### 2. 字符串处理、内存操作与安全校验
 
 内核重实现了标准库操作，并增加了防溢出（`strscpy`）和防整数回绕宏：
 - **内存块操作**（`<linux/string.h>`）：`memset()`、`memcpy()`、`memmove()`、`memcmp()`、`memzero_explicit()`（清零敏感密钥，防止被编译器优化消除）。
 - **安全字符串操作**（`<linux/string.h>`）：
+	- `strscpy(dst, src, size)`：现代内核首选的安全拷贝（替代已弃用的 `strcpy` / `strncpy`），保证目标字符串末尾以 `\0` 结尾。
+	- `strlen()`、`strcmp()`、`strncmp()`、`strchr()`、`strstr()`、`kstrtou32()` / `kstrtoint()`（字符串转整型，带进制与溢出检查）。
+- **格式化输出**（`<linux/kernel.h>`）：`snprintf()`、`scnprintf()`（返回实际写入字符数，连续拼接日志时不会溢出）。
+- **防整数溢出宏**（`<linux/overflow.h>`）：`check_add_overflow()`、`check_mul_overflow()`、`array_size(a, b)`（校验用户态传入的长度参数防回绕）。
+
+### 3. 硬件寄存器 I/O 访问（MMIO / Port I/O）与位操作
+
+驱动严禁直接解引用物理地址或裸指针读写外设寄存器，必须经过映射与标准屏障接口：
+
+- **地址映射与释放**：
+	- `ioremap()` / `iounmap()`（`<linux/io.h>`）及托管版本 `devm_ioremap_resource()`：将物理 MMIO 地址映射为内核虚拟地址。
+	- `pci_iomap()` / `pcim_iomap_regions()`（`<linux/pci.h>`）：PCIe BAR 空间专用映射接口。
+- **MMIO 读写原语**（`<linux/io.h>`）：
+	- `ioread8()` / `ioread16()` / `ioread32()` / `ioread64()` 与对应的 `iowrite*()`（通用跨架构接口，自带内存屏障）。
+	- `readb()` / `readw()` / `readl()` / `readq()` 与 `writeb()` / `writew()` / `writel()` / `writeq()`（常见于内存映射外设；若需无屏障高速批量读写可用 `readl_relaxed()` / `writel_relaxed()`）。
+- **位运算、位掩码与大小端转换**：
+	- `<linux/bits.h>` / `<linux/bitfield.h>`：`BIT(nr)`、`GENMASK(h, l)`、`FIELD_GET(mask, reg)`、`FIELD_PREP(mask, val)`。
+	- `<linux/bitops.h>`：原子位操作 `set_bit()`、`clear_bit()`、`test_and_set_bit()`，以及位查找 `find_first_bit()`、`ffs()`、`fls()`、`hweight32()`（统计 1 的个数）。
+	- `<asm/byteorder.h>`：`cpu_to_le32()`、`le32_to_cpu()`、`cpu_to_be32()`、`be32_to_cpu()`（处理 CPU 与外设寄存器/描述符的大小端差异）。
+### 4. 并发同步、原子操作与内存屏障
+#### 自旋锁
+自旋锁（Spinlock）是 Linux 内核中最核心的底层并发同步原语，主要用于保护**极短的临界区**以及**中断上下文与其他执行上下文共享的数据结构**。当一个 CPU 核心尝试获取已被其他核心占用的自旋锁时，它**不会休眠或让出 CPU**，而是在原地循环忙等（Spin），直到锁被释放。
+
+自旋锁的本质是利用 CPU 硬件提供的**原子读-改-写指令**（如 x86 的 `LOCK CMPXCHG`、ARM 的 `LDXR/STXR` 或 `LSE Atomics`）配合内存屏障实现多核互斥。
+
+类似于：
+> **你拿着一张排队号，站在自己的位置上不停看“轮到我了吗”，轮到你时用原子操作把门锁上；等的时候不离开（不睡眠），而且你站的位置本身就让别人没法插队（关抢占）。**
+
+获取流程
+```c
+spin_lock:
+  1. 关闭抢占（preempt_disable）—— 防止持锁任务被抢占后同 CPU 其他任务死锁
+  2. 原子地尝试把锁从 unlocked 改为 locked
+  3. 失败则自旋（qspinlock 会排队，减少总线风暴）
+  4. 成功后记录 owner（调试模式）
+
+spin_unlock:
+  1. 原子释放锁
+  2. 重新开启抢占（preempt_enable）	
+```
+
+| **接口函数**                                               | **关抢占** | **关软中断 (BH)** | **关本地硬中断**      | **适用场景（共享临界区的双方）**                                     |
+| ------------------------------------------------------ | ------- | ------------- | --------------- | ------------------------------------------------------ |
+| **`spin_lock()`** / `spin_unlock()`                    | 是       | 否             | 否               | 仅限**进程上下文 ↔ 进程上下文**共享（且绝不会被中断访问）                       |
+| **`spin_lock_bh()`** / `spin_unlock_bh()`              | 是       | **是**         | 否               | **进程上下文 ↔ 软中断 / Tasklet / NAPI / Timer** 共享            |
+| **`spin_lock_irq()`** / `spin_unlock_irq()`            | 是       | 否             | **是**           | **进程上下文 ↔ 硬中断 ISR** 共享，且**明确知道加锁前中断是开启的**              |
+| **`spin_lock_irqsave()`** / `spin_unlock_irqrestore()` | 是       | 否             | **是**（保存/恢复原状态） | **最安全通用**：**任何上下文 ↔ 硬中断 ISR** 共享，或在不确定当前中断开关状态的公共函数中调用 |
+| **`spin_trylock()`**                                   | 是       | 否             | 否               | 尝试获取锁，成功返回非 0，失败立刻返回 0（**不忙等**），适合避免死锁的探测逻辑            |
+**自旋锁常见问题**：
+
+<mark style="background: #FFF3A3A6;">1. 为什么需要关闭本地中断？</mark>
+假设驱动中有一个共享队列，**进程上下文（如 `ioctl`）**和**硬中断 ISR** 都会操作它。如果你在进程中只调用了普通的 `spin_lock()`（没关本地中断）：
+1. CPU 0 上的进程调用 `spin_lock()` 成功拿到锁，正在修改链表。
+2. 此时外设触发硬件中断，**恰好路由到了 CPU 0**，硬件强行打断当前进程，切入 ISR。
+3. ISR 也尝试调用 `spin_lock()` 获取同一把锁。
+4. **死锁瞬间形成**：ISR 在 CPU 0 上原地死等锁释放；而被打断的进程因为 ISR 没退出，永远无法重新获得 CPU 0 去执行 `spin_unlock()`。整个核心彻底卡死！
+<mark style="background: #FFF3A3A6;">如何解决？</mark>
+- 只要临界区会被硬中断访问，进程侧必须使用 `spin_lock_irqsave()`；若仅与软中断/NAPI/Tasklet 共享，使用 `spin_lock_bh()`。
+
+<mark style="background: #FFF3A3A6;">2. 为什么递归加锁会出现死锁（不可重入）？</mark>
+Linux 自旋锁不支持重入。同一执行流在持锁状态下，直接或通过深层函数调用链再次请求同一把锁，瞬间原地死锁。
+
+例如：驱动里有一个“复位硬件”的函数 `reset_hw()`：
+- 场景 1：用户态通过 `ioctl` 单独调用 `reset_hw()`，所以它内部必须加锁保护寄存器。
+- 场景 2：异常处理函数 `handle_error()` 已经拿到锁了，在处理完状态后，想顺手调用 `reset_hw()` 复位一下硬件。
+```c
+void reset_hw(struct my_dev *dev)
+{
+    unsigned long flags;
+    spin_lock_irqsave(&dev->lock, flags);
+    /* 写寄存器复位硬件... */
+    spin_unlock_irqrestore(&dev->lock, flags);
+}
+
+void handle_error(struct my_dev *dev)
+{
+    unsigned long flags;
+    spin_lock_irqsave(&dev->lock, flags);
+    /* 记录错误状态... */
+    reset_hw(dev);   /* 致命！自己手里还攥着 dev->lock，进去又抢一次 -> 原地自死锁 */
+    spin_unlock_irqrestore(&dev->lock, flags);
+}
+```
+<mark style="background: #FFF3A3A6;">如何解决？</mark>
+将内部辅助函数拆分为“无锁版本（如 `__do_work_locked()`）”与“带锁入口版本”，并用 `lockdep_assert_held(&lock)` 在编译/调试期强制校验持锁前提。
+```c
+/* 1. 内部辅助函数（函数内部不加锁，前提是调用者必须已经持锁） */
+static void __reset_hw_locked(struct my_dev *dev)
+{
+    lockdep_assert_held(&dev->lock);  /* 强制校验：调用我之前必须已经拿着这把锁 */
+
+    /* 纯粹的硬件复位操作，不再碰锁... */
+}
+
+/* 2. 带锁入口版本（给外部如 ioctl / sysfs 直接调用） */
+void reset_hw(struct my_dev *dev)
+{
+    unsigned long flags;
+    spin_lock_irqsave(&dev->lock, flags);
+    __reset_hw_locked(dev);
+    spin_unlock_irqrestore(&dev->lock, flags);
+}
+
+/* 3. 已经持锁的内部函数：直接调内部辅助版本，彻底避免重复加锁 */
+void handle_error(struct my_dev *dev)
+{
+    unsigned long flags;
+    spin_lock_irqsave(&dev->lock, flags);
+    /* 记录错误状态... */
+    __reset_hw_locked(dev);  /* 安全！不会二次加锁 */
+    spin_unlock_irqrestore(&dev->lock, flags);
+}
+```
+
+<mark style="background: #FFF3A3A6;">3. 为什么AB-BA交叉锁序会出现死锁？</mark>
+核 0 持有锁 A 等待锁 B，核 1 持有锁 B 等待锁 A，双核同时满载空转锁死。
+<mark style="background: #FFF3A3A6;">如何解决？</mark>
+全模块强制约定统一的加锁顺序；开发阶段开启内核 **`CONFIG_PROVE_LOCKING`（Lockdep）**，无需等到死锁真正发生即可自动捕获潜在的锁依赖环。
+
+<mark style="background: #FFF3A3A6;">4. 持锁状态下调用可引起系统睡眠的函数会出现什么问题？</mark>
+获取自旋锁后本地抢占已被关闭，进入原子上下文。此时若调用 `msleep()`、`mutex_lock()`、`copy_from_user()`、`vmalloc()` 或 `kmalloc(..., GFP_KERNEL)`，一旦触发调度切换，内核直接报 `BUG: scheduling while atomic` 崩溃，甚至引发调度器死锁。
+<mark style="background: #FFF3A3A6;">如何解决？</mark>
+持锁期间严禁任何可能阻塞的调用，内存分配必须改用 `GFP_ATOMIC` 并做好判空处理。
+
+
+
+
+自旋锁必须遵守的规则：
+- 持锁期间绝对禁止睡眠（原子上下文红线）；
+- 临界区必须极短；
+- 严禁递归加锁（不可重入）；
+- 多把锁必须严格按固定顺序获取；
+#### 互斥锁
+互斥锁（`struct mutex`）是 Linux 内核中最常用的**可睡眠互斥原语**，专门用于保护**仅在进程上下文运行、耗时较长或临界区内可能发生睡眠**的共享资源（例如用户线程通过 `ioctl` 提交 DMA 请求、I2C/SPI/MDIO 等慢速总线通信）。当线程尝试获取已被占用的互斥锁时，它会主动让出 CPU 进入休眠状态（阻塞），待锁释放后再被调度器唤醒。
+
+
+
+
+|**接口函数**|**行为与返回值**|**典型适用场景**|
+|---|---|---|
+|**`DEFINE_MUTEX(name)`** / **`mutex_init(&lock)`**|静态定义或动态初始化互斥锁|全局静态锁用前者；内嵌在设备私有结构体（`devm_kzalloc`）中的锁必须在 `probe()` 中用后者初始化|
+|**`mutex_lock(&lock)`**|拿不到锁则进入**不可中断睡眠**（`D` 状态），不响应信号|临界区极短且绝不能中途被打断的内核内部逻辑（慎用于可能长期阻塞的硬件等待）|
+|**`mutex_lock_interruptible(&lock)`**|拿不到锁则进入**可中断睡眠**（`S` 状态）；成功返回 `0`，被信号（如 `Ctrl+C`）打断返回 `-EINTR`|**用户态系统调用（`read`/`write`/`ioctl`）首选**，避免硬件异常卡死时用户进程变成杀不死的僵尸 `D` 态|
+|**`mutex_lock_killable(&lock)`**|仅响应致命信号（如 `SIGKILL`），被打断返回 `-EINTR`|不希望被普通信号打断、但允许用户用 `kill -9` 强杀的场景|
+|**`mutex_trylock(&lock)`**|尝试获取锁，**绝不睡眠**；成功返回 `1`，失败立刻返回 `0`|非阻塞试探（如用户态 `O_NONBLOCK` 标志下的访问）|
+|**`mutex_unlock(&lock)`**|释放互斥锁并唤醒等待队列中的下一个线程|必须由持锁线程成对调用|
+|**`mutex_destroy(&lock)`**|调试阶段标记锁已销毁（开启 `CONFIG_DEBUG_MUTEXES` 时检测非法复用）|设备 `remove()` 释放私有结构体前调用|
+
+自旋锁必须遵守的规则：
+- 严禁在中断或原子上下文中使用；
+- 严格的“谁加锁、谁解锁”所有权原则（Ownership）；
+- 严禁递归加锁（不可重入）；
+- 严禁对已持有的锁重新初始化或释放其宿主内存；
 - 
+
+
+
+#### 原子变量
+
+#### 等待与完成
+
+#### 防优化屏障
+
 
