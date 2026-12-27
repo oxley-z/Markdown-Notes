@@ -47,6 +47,43 @@
     margin-right: auto;
 }
 
+.obsidian-git-commit-message-shortcut {
+    margin-inline-start: 0.5em;
+    padding: 0 0.3em;
+    border: 1px solid currentColor;
+    border-radius: var(--radius-s);
+    background: transparent;
+    box-shadow: none;
+    color: inherit;
+    font-family: inherit;
+    font-size: 0.85em;
+    opacity: 0.75;
+}
+
+.obsidian-git-commit-files {
+    margin-bottom: var(--size-4-3);
+    font-size: var(--font-ui-small);
+}
+
+.obsidian-git-commit-files summary {
+    cursor: var(--cursor);
+}
+
+.obsidian-git-commit-files ul {
+    max-height: min(10em, 25vh);
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+    margin: var(--size-4-1) 0 0;
+    padding-inline-start: 1.5em;
+    color: var(--text-muted);
+}
+
+.obsidian-git-commit-message-input {
+    width: 100%;
+    min-height: 8em;
+    resize: vertical;
+}
+
 .obsidian-git-disabled {
     opacity: 0.5;
 }
@@ -934,4 +971,21 @@ div:hover > .git-gutter-marker.git-changedelete {
 
 .is-mobile .git-conflict-actions-widget .nav-action-button {
     flex: 1 1 auto;
+}
+
+.git-clone-form label {
+    display: block;
+    margin-top: var(--size-4-3);
+}
+
+.git-clone-form input[type="text"],
+.git-clone-form select {
+    display: block;
+    width: 100%;
+    margin-top: var(--size-4-1);
+}
+
+.git-clone-form div.mod-warning {
+    color: var(--text-error);
+    margin-top: var(--size-4-2);
 }

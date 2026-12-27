@@ -1,9 +1,9 @@
 {
   "id": "obsidian-custom-attachment-location",
   "name": "Custom Attachment Location",
-  "version": "17.4.1",
-  "minAppVersion": "1.15.0",
-  "description": "Customize attachment location with variables({{noteFileName}}, {{date:format}}, etc) like typora.",
+  "version": "17.7.0",
+  "minAppVersion": "1.16.2",
+  "description": "Choose where each attachment is saved and what it is called, from a pattern of tokens, then tidy the attachments you already have.",
   "author": "mnaoumov (created by RainCat1998)",
   "authorUrl": "https://github.com/mnaoumov/",
   "isDesktopOnly": false,

@@ -15,5 +15,11 @@
   "shouldUpdateLinks": true,
   "treatAsAttachmentExtensions": [
     ".excalidraw.md"
-  ]
+  ],
+  "isVaultCaretakerSuggestionDeclined": false,
+  "__obsidianLib": {
+    "changelogNotice": {
+      "lastSeenVersion": "6.0.0"
+    }
+  }
 }
